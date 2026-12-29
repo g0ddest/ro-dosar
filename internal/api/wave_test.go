@@ -329,6 +329,7 @@ func TestGetDocument_WaveUsesCohortCells(t *testing.T) {
 	}
 	handler := NewHandler(docRepo, NewMockAppointmentRepository(), statsRepo,
 		&MockAuditRepository{}, &MockOrdinRepository{}, &MockOathRepository{})
+	handler.now = func() time.Time { return fixtureNow }
 
 	rec := doDocumentRequest(t, handler, "39946", "RD", "2024")
 

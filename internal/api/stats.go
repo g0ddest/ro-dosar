@@ -144,13 +144,13 @@ func (h *Handler) loadStats(ctx context.Context) (*StatsResponse, error) {
 		return nil, err
 	}
 
-	since := time.Now().AddDate(0, 0, -activityWindowDays)
+	since := h.now().AddDate(0, 0, -activityWindowDays)
 	activity, err := h.statsRepo.GetRecentActivity(ctx, since)
 	if err != nil {
 		return nil, err
 	}
 
-	return buildStatsResponse(yearly, activity, time.Now()), nil
+	return buildStatsResponse(yearly, activity, h.now()), nil
 }
 
 // GetStats handles GET /api/v1/stats
@@ -183,7 +183,7 @@ func (h *Handler) buildQueueInfo(ctx context.Context, doc *domain.Document) (*Qu
 
 	for _, cat := range stats.Categories {
 		if cat.Category.Code == doc.Category.String() {
-			return buildWaveEstimate(cat, cells, doc.RegisteredAt.Year(), doc.DocumentNumber.Number, time.Now()), nil
+			return buildWaveEstimate(cat, cells, doc.RegisteredAt.Year(), doc.DocumentNumber.Number, h.now()), nil
 		}
 	}
 	return nil, nil
@@ -254,7 +254,7 @@ func (h *Handler) loadCohortStats(ctx context.Context) (*CohortStatsResponse, er
 	if err != nil {
 		return nil, err
 	}
-	return buildCohortResponse(cells, time.Now()), nil
+	return buildCohortResponse(cells, h.now()), nil
 }
 
 // GetCohortStats handles GET /api/v1/stats/cohorts

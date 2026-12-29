@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -22,6 +23,9 @@ type Handler struct {
 
 	statsCache  *staleCache[StatsResponse]
 	cohortCache *staleCache[CohortStatsResponse]
+
+	// now is the clock used for estimates; tests override it
+	now func() time.Time
 }
 
 // NewHandler creates a new API handler
@@ -35,6 +39,7 @@ func NewHandler(documentRepo repository.DocumentRepository, appointmentRepo repo
 		oathRepo:        oathRepo,
 		statsCache:      newStaleCache[StatsResponse](),
 		cohortCache:     newStaleCache[CohortStatsResponse](),
+		now:             time.Now,
 	}
 }
 
