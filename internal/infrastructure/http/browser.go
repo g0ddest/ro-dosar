@@ -34,7 +34,11 @@ func NewBrowserClient(timeout time.Duration) *BrowserClient {
 }
 
 // initBrowserLocked initializes the browser without locking (must be called with lock held)
-func (b *BrowserClient) initBrowserLocked(_ context.Context, url string) error {
+func (b *BrowserClient) initBrowserLocked(ctx context.Context, url string) error {
+	// The caller may have spent its whole deadline waiting for the lock
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if b.initialized {
 		return nil
 	}
@@ -52,12 +56,22 @@ func (b *BrowserClient) initBrowserLocked(_ context.Context, url string) error {
 	b.allocCtx, b.allocCancel = chromedp.NewExecAllocator(context.Background(), opts...)
 	b.taskCtx, b.taskCancel = chromedp.NewContext(b.allocCtx)
 
+	// Start the browser on the long-lived context: chromedp ties the browser's
+	// lifetime to the context of the first Run
+	if err := chromedp.Run(b.taskCtx); err != nil {
+		b.resetLocked()
+		return fmt.Errorf("failed to initialize browser: %w", err)
+	}
+
 	// Navigate to the base URL to solve the JS challenge
-	err := chromedp.Run(b.taskCtx,
+	opCtx, cancel := b.operationContext(ctx, b.timeout)
+	defer cancel()
+	err := chromedp.Run(opCtx,
 		chromedp.Navigate(url),
 		chromedp.Sleep(10*time.Second),
 	)
 	if err != nil {
+		b.resetLocked()
 		return fmt.Errorf("failed to initialize browser: %w", err)
 	}
 
@@ -65,17 +79,34 @@ func (b *BrowserClient) initBrowserLocked(_ context.Context, url string) error {
 	return nil
 }
 
+// operationContext derives a context for one browser operation, bounded by
+// timeout and by the caller's cancellation
+func (b *BrowserClient) operationContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	opCtx, cancel := context.WithTimeout(b.taskCtx, timeout)
+	stop := context.AfterFunc(ctx, cancel)
+	return opCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
 // Close closes the browser session
 func (b *BrowserClient) Close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.resetLocked()
+}
 
+// resetLocked terminates the browser process so the next call starts a fresh
+// one (must be called with lock held)
+func (b *BrowserClient) resetLocked() {
 	if b.taskCancel != nil {
 		b.taskCancel()
 	}
 	if b.allocCancel != nil {
 		b.allocCancel()
 	}
+	b.taskCancel, b.allocCancel = nil, nil
 	b.initialized = false
 }
 
@@ -102,7 +133,7 @@ func (b *BrowserClient) fetchPage(ctx context.Context, url string, wait chromedp
 	}
 
 	// Create a context with 1 minute timeout for waiting PDF links
-	timeoutCtx, cancel := context.WithTimeout(b.taskCtx, 1*time.Minute)
+	timeoutCtx, cancel := b.operationContext(ctx, 1*time.Minute)
 	defer cancel()
 
 	var html string
@@ -112,6 +143,7 @@ func (b *BrowserClient) fetchPage(ctx context.Context, url string, wait chromedp
 		chromedp.OuterHTML("html", &html),
 	)
 	if err != nil {
+		b.resetLocked()
 		return nil, "", fmt.Errorf("failed to fetch page (timeout waiting for PDF links): %w", err)
 	}
 
@@ -157,7 +189,9 @@ func (b *BrowserClient) FetchPDF(ctx context.Context, url string) ([]byte, strin
 	// Execute fetch and wait for result variable to be set
 	var base64Data string
 	var ready bool
-	err := chromedp.Run(b.taskCtx,
+	opCtx, cancel := b.operationContext(ctx, b.timeout)
+	defer cancel()
+	err := chromedp.Run(opCtx,
 		chromedp.Evaluate(fmt.Sprintf("window['%s'] = null", resultVar), nil),
 		chromedp.Evaluate(script, nil),
 		// Wait for the variable to be non-null, ignore the boolean result
@@ -166,11 +200,12 @@ func (b *BrowserClient) FetchPDF(ctx context.Context, url string) ([]byte, strin
 		chromedp.Evaluate(fmt.Sprintf("window['%s']", resultVar), &base64Data),
 	)
 	if err != nil {
+		b.resetLocked()
 		return nil, "", fmt.Errorf("failed to fetch PDF: %w", err)
 	}
 
 	// Clean up global variable
-	_ = chromedp.Run(b.taskCtx, chromedp.Evaluate(fmt.Sprintf("delete window['%s']", resultVar), nil))
+	_ = chromedp.Run(opCtx, chromedp.Evaluate(fmt.Sprintf("delete window['%s']", resultVar), nil))
 
 	if base64Data == "" {
 		return nil, "", fmt.Errorf("no PDF data received")
