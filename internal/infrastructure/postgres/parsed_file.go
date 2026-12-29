@@ -25,7 +25,7 @@ func NewParsedFileRepository(db *DB) *ParsedFileRepository {
 // GetByURI retrieves a parsed file by its URI
 func (r *ParsedFileRepository) GetByURI(ctx context.Context, uri string) (*domain.ParsedFile, error) {
 	query := `
-		SELECT uri, hash, category, type, COALESCE(status, 'PARSED') as status, created_at, updated_at
+		SELECT uri, hash, etag, category, type, COALESCE(status, 'PARSED') as status, created_at, updated_at
 		FROM parsed_files
 		WHERE uri = $1
 	`
@@ -33,6 +33,7 @@ func (r *ParsedFileRepository) GetByURI(ctx context.Context, uri string) (*domai
 	var (
 		fileURI   string
 		hash      string
+		etag      string
 		category  string
 		fileType  string
 		status    string
@@ -43,6 +44,7 @@ func (r *ParsedFileRepository) GetByURI(ctx context.Context, uri string) (*domai
 	err := r.db.Pool.QueryRow(ctx, query, uri).Scan(
 		&fileURI,
 		&hash,
+		&etag,
 		&category,
 		&fileType,
 		&status,
@@ -60,6 +62,7 @@ func (r *ParsedFileRepository) GetByURI(ctx context.Context, uri string) (*domai
 	return &domain.ParsedFile{
 		URI:       fileURI,
 		Hash:      hash,
+		ETag:      etag,
 		Category:  domain.Category(category),
 		Type:      domain.FileType(fileType),
 		Status:    domain.FileStatus(status),
@@ -71,10 +74,11 @@ func (r *ParsedFileRepository) GetByURI(ctx context.Context, uri string) (*domai
 // Save creates or updates a parsed file record
 func (r *ParsedFileRepository) Save(ctx context.Context, file *domain.ParsedFile) error {
 	query := `
-		INSERT INTO parsed_files (uri, hash, category, type, status, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO parsed_files (uri, hash, etag, category, type, status, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (uri) DO UPDATE SET
 			hash = EXCLUDED.hash,
+			etag = EXCLUDED.etag,
 			category = EXCLUDED.category,
 			type = EXCLUDED.type,
 			status = EXCLUDED.status,
@@ -84,6 +88,7 @@ func (r *ParsedFileRepository) Save(ctx context.Context, file *domain.ParsedFile
 	_, err := r.db.Pool.Exec(ctx, query,
 		file.URI,
 		file.Hash,
+		file.ETag,
 		file.Category.String(),
 		file.Type.String(),
 		file.Status.String(),
@@ -104,7 +109,7 @@ func (r *ParsedFileRepository) Delete(ctx context.Context, uri string) error {
 // List retrieves parsed files with optional filtering
 func (r *ParsedFileRepository) List(ctx context.Context, filter repository.ParsedFileFilter) ([]*domain.ParsedFile, error) {
 	query := `
-		SELECT uri, hash, category, type, COALESCE(status, 'PARSED') as status, created_at, updated_at
+		SELECT uri, hash, etag, category, type, COALESCE(status, 'PARSED') as status, created_at, updated_at
 		FROM parsed_files
 		WHERE 1=1
 	`
@@ -147,6 +152,7 @@ func (r *ParsedFileRepository) List(ctx context.Context, filter repository.Parse
 		var (
 			fileURI   string
 			hash      string
+			etag      string
 			category  string
 			fileType  string
 			status    string
@@ -154,13 +160,14 @@ func (r *ParsedFileRepository) List(ctx context.Context, filter repository.Parse
 			updatedAt time.Time
 		)
 
-		if err := rows.Scan(&fileURI, &hash, &category, &fileType, &status, &createdAt, &updatedAt); err != nil {
+		if err := rows.Scan(&fileURI, &hash, &etag, &category, &fileType, &status, &createdAt, &updatedAt); err != nil {
 			return nil, err
 		}
 
 		files = append(files, &domain.ParsedFile{
 			URI:       fileURI,
 			Hash:      hash,
+			ETag:      etag,
 			Category:  domain.Category(category),
 			Type:      domain.FileType(fileType),
 			Status:    domain.FileStatus(status),

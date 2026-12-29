@@ -114,6 +114,7 @@ type CheckFileHashInput struct {
 type CheckFileHashOutput struct {
 	Exists      bool
 	CurrentHash string
+	ETag        string
 	Status      string // PARSED or NOT_FOUND
 }
 
@@ -129,6 +130,7 @@ func (a *Activities) CheckFileHash(ctx context.Context, input CheckFileHashInput
 	return &CheckFileHashOutput{
 		Exists:      true,
 		CurrentHash: file.Hash,
+		ETag:        file.ETag,
 		Status:      file.Status.String(),
 	}, nil
 }
@@ -136,20 +138,30 @@ func (a *Activities) CheckFileHash(ctx context.Context, input CheckFileHashInput
 // DownloadPDFInput contains input for DownloadPDF activity
 type DownloadPDFInput struct {
 	URL string
+	// ETag of the already parsed version; empty forces a full download
+	ETag string
 }
 
 // DownloadPDFOutput contains output from DownloadPDF activity
 // Note: Content is stored in database, only hash is returned to avoid size limits
 type DownloadPDFOutput struct {
 	Hash string
+	ETag string
+	// NotModified is true when the server confirmed the known ETag is current;
+	// nothing was downloaded and Hash is empty
+	NotModified bool
 }
 
 // DownloadPDF downloads a PDF file using the browser session and stores content in database
 func (a *Activities) DownloadPDF(ctx context.Context, input DownloadPDFInput) (*DownloadPDFOutput, error) {
-	content, _, err := a.browserClient.FetchPDF(ctx, input.URL)
+	result, err := a.browserClient.FetchPDF(ctx, input.URL, input.ETag)
 	if err != nil {
 		return nil, err
 	}
+	if result.NotModified {
+		return &DownloadPDFOutput{ETag: input.ETag, NotModified: true}, nil
+	}
+	content := result.Content
 
 	// Extract text to calculate hash from content instead of binary data
 	// This ensures uniqueness based on actual content rather than PDF structure
@@ -170,7 +182,7 @@ func (a *Activities) DownloadPDF(ctx context.Context, input DownloadPDFInput) (*
 		return nil, err
 	}
 
-	return &DownloadPDFOutput{Hash: hashStr}, nil
+	return &DownloadPDFOutput{Hash: hashStr, ETag: result.ETag}, nil
 }
 
 // ParseApplicationPDFInput contains input for ParseApplicationPDF activity
@@ -307,6 +319,7 @@ func (a *Activities) ParseAppointmentPDF(ctx context.Context, input ParseAppoint
 type SaveParsedFileInput struct {
 	URI      string
 	Hash     string
+	ETag     string
 	Category string
 	Type     string
 }
@@ -319,6 +332,7 @@ func (a *Activities) SaveParsedFile(ctx context.Context, input SaveParsedFileInp
 		domain.Category(input.Category),
 		domain.FileType(input.Type),
 	)
+	file.ETag = input.ETag
 	return a.parsedFileRepo.Save(ctx, file)
 }
 

@@ -44,6 +44,7 @@ func (s FileStatus) String() string {
 type ParsedFile struct {
 	URI       string
 	Hash      string
+	ETag      string // HTTP ETag of the parsed version, empty if unknown
 	Category  Category
 	Type      FileType
 	Status    FileStatus

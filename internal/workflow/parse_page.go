@@ -36,8 +36,12 @@ func ParsePageWorkflow(ctx workflow.Context, input ParsePageWorkflowInput) (*Par
 	var activities *activity.Activities
 
 	// Step 1: Fetch the HTML page
+	siteCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 5 * time.Minute,
+		RetryPolicy:         &SiteRetryPolicy,
+	})
 	var fetchOutput activity.FetchPageOutput
-	err := workflow.ExecuteActivity(ctx, activities.FetchPage, activity.FetchPageInput{
+	err := workflow.ExecuteActivity(siteCtx, activities.FetchPage, activity.FetchPageInput{
 		URL: input.URL,
 	}).Get(ctx, &fetchOutput)
 	if err != nil {
@@ -53,31 +57,44 @@ func ParsePageWorkflow(ctx workflow.Context, input ParsePageWorkflowInput) (*Par
 
 	logger.Info("Found PDF links", "count", len(extractOutput.Links))
 
-	// Step 3: Process each PDF in a child workflow
+	// Step 3: Process the PDFs one at a time, each in a child workflow. All
+	// downloads share one browser, so running them in parallel only makes them
+	// time out in its queue, and the pauses keep the load on the site low.
 	output := &ParsePageWorkflowOutput{}
-	var futures []workflow.ChildWorkflowFuture
+	consecutiveFailures := 0
 
 	// Get workflow start time for unique child workflow IDs
 	workflowStartTime := workflow.GetInfo(ctx).WorkflowStartTime.Unix()
 
-	for _, link := range extractOutput.Links {
+	for i, link := range extractOutput.Links {
+		if i > 0 {
+			if err := workflow.Sleep(ctx, downloadPause); err != nil {
+				return nil, err
+			}
+		}
+
 		cwo := workflow.ChildWorkflowOptions{
 			WorkflowID: fmt.Sprintf("process-file-%s-%d", hashString(link.URL), workflowStartTime),
 		}
 		childCtx := workflow.WithChildOptions(ctx, cwo)
 
-		future := workflow.ExecuteChildWorkflow(childCtx, ProcessFileWorkflow, ProcessFileWorkflowInput{
-			PDFLink: link,
-		})
-		futures = append(futures, future)
-	}
-
-	// Wait for all child workflows to complete
-	for _, future := range futures {
 		var childOutput ProcessFileWorkflowOutput
-		if err := future.Get(ctx, &childOutput); err != nil {
+		if err := workflow.ExecuteChildWorkflow(childCtx, ProcessFileWorkflow, ProcessFileWorkflowInput{
+			PDFLink: link,
+		}).Get(ctx, &childOutput); err != nil {
 			output.Errors = append(output.Errors, err.Error())
-		} else if childOutput.Processed {
+			consecutiveFailures++
+			if consecutiveFailures >= maxConsecutiveFailures {
+				skipped := len(extractOutput.Links) - i - 1
+				logger.Error("Too many consecutive failures, stopping", "skipped", skipped)
+				output.Errors = append(output.Errors, fmt.Sprintf(
+					"stopped after %d consecutive failures, %d files not checked", consecutiveFailures, skipped))
+				break
+			}
+			continue
+		}
+		consecutiveFailures = 0
+		if childOutput.Processed {
 			output.ProcessedFiles++
 		}
 	}
@@ -157,7 +174,8 @@ func ProcessFileWorkflow(ctx workflow.Context, input ProcessFileWorkflowInput) (
 
 	var downloadOutput activity.DownloadPDFOutput
 	err = workflow.ExecuteActivity(downloadCtx, activities.DownloadPDF, activity.DownloadPDFInput{
-		URL: input.PDFLink.URL,
+		URL:  input.PDFLink.URL,
+		ETag: checkOutput.ETag,
 	}).Get(ctx, &downloadOutput)
 	if err != nil {
 		// Check if this is a 404 error - save as NOT_FOUND and skip
@@ -173,9 +191,26 @@ func ProcessFileWorkflow(ctx workflow.Context, input ProcessFileWorkflowInput) (
 		return &ProcessFileWorkflowOutput{Error: err.Error()}, err
 	}
 
+	if downloadOutput.NotModified {
+		logger.Info("File not modified on server, skipping", "url", input.PDFLink.URL)
+		return &ProcessFileWorkflowOutput{Skipped: true}, nil
+	}
+
 	// Step 3: Check if file has changed
 	if checkOutput.Exists && checkOutput.CurrentHash == downloadOutput.Hash {
 		logger.Info("File unchanged, skipping", "url", input.PDFLink.URL)
+		if downloadOutput.ETag != checkOutput.ETag {
+			// Remember the ETag so the next run does not download the file again
+			if err := workflow.ExecuteActivity(ctx, activities.SaveParsedFile, activity.SaveParsedFileInput{
+				URI:      input.PDFLink.URL,
+				Hash:     downloadOutput.Hash,
+				ETag:     downloadOutput.ETag,
+				Category: input.PDFLink.Category,
+				Type:     input.PDFLink.Type,
+			}).Get(ctx, nil); err != nil {
+				logger.Warn("Failed to save the file ETag", "url", input.PDFLink.URL, "error", err)
+			}
+		}
 		return &ProcessFileWorkflowOutput{Skipped: true}, nil
 	}
 
@@ -197,6 +232,7 @@ func ProcessFileWorkflow(ctx workflow.Context, input ProcessFileWorkflowInput) (
 	err = workflow.ExecuteActivity(ctx, activities.SaveParsedFile, activity.SaveParsedFileInput{
 		URI:      input.PDFLink.URL,
 		Hash:     downloadOutput.Hash,
+		ETag:     downloadOutput.ETag,
 		Category: input.PDFLink.Category,
 		Type:     input.PDFLink.Type,
 	}).Get(ctx, nil)

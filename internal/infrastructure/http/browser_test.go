@@ -1,14 +1,20 @@
 package http
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"net"
+	nethttp "net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"ro-dosar/internal/domain"
 )
 
 // chromeChildren counts live Chrome root processes spawned by this test binary.
@@ -106,5 +112,58 @@ func TestBrowserClient_HungPageHonorsDeadline(t *testing.T) {
 
 	if n := chromeChildren(t); n != 0 {
 		t.Fatalf("%d Chrome processes still running after a hung page", n)
+	}
+}
+
+func TestBrowserClient_FetchPDFIsConditional(t *testing.T) {
+	requireChrome(t)
+
+	const etag = `"v1"`
+	pdf := []byte("%PDF-1.4 test")
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<a href="/a.pdf">a</a>`))
+		case "/a.pdf":
+			w.Header().Set("ETag", etag)
+			if r.Header.Get("If-None-Match") == etag {
+				w.WriteHeader(nethttp.StatusNotModified)
+				return
+			}
+			_, _ = w.Write(pdf)
+		default:
+			nethttp.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	b := NewBrowserClient(time.Minute)
+	defer b.Close()
+	ctx := context.Background()
+	if _, _, err := b.FetchPage(ctx, srv.URL+"/"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, known := range []string{"", `"old"`} {
+		got, err := b.FetchPDF(ctx, srv.URL+"/a.pdf", known)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.NotModified || got.ETag != etag || !bytes.Equal(got.Content, pdf) {
+			t.Errorf("known etag %q: unexpected result %+v", known, got)
+		}
+	}
+
+	got, err := b.FetchPDF(ctx, srv.URL+"/a.pdf", etag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.NotModified || len(got.Content) != 0 {
+		t.Errorf("expected not modified, got %+v", got)
+	}
+
+	if _, err := b.FetchPDF(ctx, srv.URL+"/missing.pdf", ""); !errors.Is(err, domain.ErrRemoteFileNotFound) {
+		t.Errorf("expected ErrRemoteFileNotFound, got %v", err)
 	}
 }

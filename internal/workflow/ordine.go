@@ -34,12 +34,17 @@ func OrdineIndexWorkflow(ctx workflow.Context, input OrdineIndexWorkflowInput) (
 	}
 	ctx = workflow.WithActivityOptions(ctx, ao)
 
+	siteCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 5 * time.Minute,
+		RetryPolicy:         &SiteRetryPolicy,
+	})
+
 	var activities *activity.Activities
 	output := &OrdineIndexWorkflowOutput{}
 
 	for _, pageURL := range input.URLs {
 		var fetchOutput activity.FetchPageOutput
-		if err := workflow.ExecuteActivity(ctx, activities.FetchPage, activity.FetchPageInput{
+		if err := workflow.ExecuteActivity(siteCtx, activities.FetchPage, activity.FetchPageInput{
 			URL: pageURL,
 		}).Get(ctx, &fetchOutput); err != nil {
 			logger.Error("Ordine page fetch failed", "url", pageURL, "error", err)
@@ -69,7 +74,7 @@ func OrdineIndexWorkflow(ctx workflow.Context, input OrdineIndexWorkflowInput) (
 
 	if input.OathPageURL != "" {
 		var oathPage activity.FetchPageOutput
-		if err := workflow.ExecuteActivity(ctx, activities.FetchPage, activity.FetchPageInput{
+		if err := workflow.ExecuteActivity(siteCtx, activities.FetchPage, activity.FetchPageInput{
 			URL:         input.OathPageURL,
 			WaitDOMOnly: true,
 		}).Get(ctx, &oathPage); err != nil {
@@ -107,7 +112,7 @@ func OrdineIndexWorkflow(ctx workflow.Context, input OrdineIndexWorkflowInput) (
 			}
 
 			var download activity.DownloadPDFOutput
-			if err := workflow.ExecuteActivity(ctx, activities.DownloadPDF, activity.DownloadPDFInput{
+			if err := workflow.ExecuteActivity(siteCtx, activities.DownloadPDF, activity.DownloadPDFInput{
 				URL: listURL,
 			}).Get(ctx, &download); err != nil {
 				logger.Error("Oath list download failed", "url", listURL, "error", err)
@@ -116,10 +121,10 @@ func OrdineIndexWorkflow(ctx workflow.Context, input OrdineIndexWorkflowInput) (
 			}
 
 			var parsed activity.ParseOathListPDFOutput
-			if err := workflow.ExecuteActivity(ctx, activities.ParseOathListPDF, activity.ParseOathListPDFInput(download)).Get(ctx, &parsed); err != nil {
+			if err := workflow.ExecuteActivity(ctx, activities.ParseOathListPDF, activity.ParseOathListPDFInput{Hash: download.Hash}).Get(ctx, &parsed); err != nil {
 				logger.Error("Oath list parse failed", "url", listURL, "error", err)
 				output.Failed = append(output.Failed, listURL)
-				if err := workflow.ExecuteActivity(ctx, activities.DeletePDFContent, activity.DeletePDFContentInput(download)).Get(ctx, nil); err != nil {
+				if err := workflow.ExecuteActivity(ctx, activities.DeletePDFContent, activity.DeletePDFContentInput{Hash: download.Hash}).Get(ctx, nil); err != nil {
 					logger.Error("Oath pdf-content cleanup failed", "hash", download.Hash, "error", err)
 				}
 				continue
@@ -128,7 +133,7 @@ func OrdineIndexWorkflow(ctx workflow.Context, input OrdineIndexWorkflowInput) (
 			if len(parsed.Entries) == 0 {
 				logger.Error("Oath list parsed to zero entries — leaving unparsed for retry", "url", listURL)
 				output.Failed = append(output.Failed, listURL)
-				if err := workflow.ExecuteActivity(ctx, activities.DeletePDFContent, activity.DeletePDFContentInput(download)).Get(ctx, nil); err != nil {
+				if err := workflow.ExecuteActivity(ctx, activities.DeletePDFContent, activity.DeletePDFContentInput{Hash: download.Hash}).Get(ctx, nil); err != nil {
 					logger.Error("Oath pdf-content cleanup failed", "hash", download.Hash, "error", err)
 				}
 				continue
@@ -142,7 +147,7 @@ func OrdineIndexWorkflow(ctx workflow.Context, input OrdineIndexWorkflowInput) (
 			}).Get(ctx, nil); err != nil {
 				logger.Error("Oath schedule save failed", "url", listURL, "error", err)
 				output.Failed = append(output.Failed, listURL)
-				if err := workflow.ExecuteActivity(ctx, activities.DeletePDFContent, activity.DeletePDFContentInput(download)).Get(ctx, nil); err != nil {
+				if err := workflow.ExecuteActivity(ctx, activities.DeletePDFContent, activity.DeletePDFContentInput{Hash: download.Hash}).Get(ctx, nil); err != nil {
 					logger.Error("Oath pdf-content cleanup failed", "hash", download.Hash, "error", err)
 				}
 				continue
@@ -151,13 +156,14 @@ func OrdineIndexWorkflow(ctx workflow.Context, input OrdineIndexWorkflowInput) (
 			if err := workflow.ExecuteActivity(ctx, activities.SaveParsedFile, activity.SaveParsedFileInput{
 				URI:      listURL,
 				Hash:     download.Hash,
+				ETag:     download.ETag,
 				Category: "ALL",
 				Type:     "OATH_LIST",
 			}).Get(ctx, nil); err != nil {
 				logger.Error("Oath parsed-file record failed", "url", listURL, "error", err)
 			}
 
-			if err := workflow.ExecuteActivity(ctx, activities.DeletePDFContent, activity.DeletePDFContentInput(download)).Get(ctx, nil); err != nil {
+			if err := workflow.ExecuteActivity(ctx, activities.DeletePDFContent, activity.DeletePDFContentInput{Hash: download.Hash}).Get(ctx, nil); err != nil {
 				logger.Error("Oath pdf-content cleanup failed", "hash", download.Hash, "error", err)
 			}
 

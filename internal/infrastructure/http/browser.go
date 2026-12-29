@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -151,13 +152,27 @@ func (b *BrowserClient) fetchPage(ctx context.Context, url string, wait chromedp
 	return []byte(html), hex.EncodeToString(hash[:]), nil
 }
 
-// FetchPDF fetches a PDF file using the browser's established session
-func (b *BrowserClient) FetchPDF(ctx context.Context, url string) ([]byte, string, error) {
+// PDFResult is the outcome of a PDF fetch
+type PDFResult struct {
+	Content     []byte
+	ETag        string
+	NotModified bool // the server confirmed knownETag is current; Content is empty
+}
+
+// FetchPDF fetches a PDF file using the browser's established session. With a
+// non-empty knownETag the request is conditional, so an unchanged file is not
+// downloaded again.
+func (b *BrowserClient) FetchPDF(ctx context.Context, url, knownETag string) (*PDFResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if err := b.initBrowserLocked(ctx, url); err != nil {
-		return nil, "", err
+		return nil, err
+	}
+
+	etagJS, err := json.Marshal(knownETag)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode etag: %w", err)
 	}
 
 	// Use a unique variable name to avoid collisions (though we now have a lock)
@@ -166,7 +181,15 @@ func (b *BrowserClient) FetchPDF(ctx context.Context, url string) ([]byte, strin
 	script := fmt.Sprintf(`
 		(async function() {
 			try {
-				const response = await fetch('%s');
+				const etag = %s;
+				const response = await fetch('%s', {
+					cache: 'no-store',
+					headers: etag ? {'If-None-Match': etag} : {},
+				});
+				if (etag && response.status === 304) {
+					window['%s'] = 'NOT_MODIFIED';
+					return;
+				}
 				if (!response.ok) {
 					window['%s'] = 'ERROR:HTTP ' + response.status;
 					return;
@@ -174,7 +197,7 @@ func (b *BrowserClient) FetchPDF(ctx context.Context, url string) ([]byte, strin
 				const blob = await response.blob();
 				const reader = new FileReader();
 				reader.onloadend = () => {
-					window['%s'] = reader.result.split(',')[1];
+					window['%s'] = (response.headers.get('ETag') || '') + '\n' + reader.result.split(',')[1];
 				};
 				reader.onerror = () => {
 					window['%s'] = 'ERROR:FileReader error';
@@ -184,49 +207,53 @@ func (b *BrowserClient) FetchPDF(ctx context.Context, url string) ([]byte, strin
 				window['%s'] = 'ERROR:' + e.toString();
 			}
 		})()
-	`, url, resultVar, resultVar, resultVar, resultVar)
+	`, etagJS, url, resultVar, resultVar, resultVar, resultVar, resultVar)
 
 	// Execute fetch and wait for result variable to be set
-	var base64Data string
+	var raw string
 	var ready bool
 	opCtx, cancel := b.operationContext(ctx, b.timeout)
 	defer cancel()
-	err := chromedp.Run(opCtx,
+	err = chromedp.Run(opCtx,
 		chromedp.Evaluate(fmt.Sprintf("window['%s'] = null", resultVar), nil),
 		chromedp.Evaluate(script, nil),
 		// Wait for the variable to be non-null, ignore the boolean result
 		chromedp.Poll(fmt.Sprintf("window['%s'] !== null", resultVar), &ready, chromedp.WithPollingInterval(100*time.Millisecond)),
 		// Now fetch the actual string value
-		chromedp.Evaluate(fmt.Sprintf("window['%s']", resultVar), &base64Data),
+		chromedp.Evaluate(fmt.Sprintf("window['%s']", resultVar), &raw),
 	)
 	if err != nil {
 		b.resetLocked()
-		return nil, "", fmt.Errorf("failed to fetch PDF: %w", err)
+		return nil, fmt.Errorf("failed to fetch PDF: %w", err)
 	}
 
 	// Clean up global variable
 	_ = chromedp.Run(opCtx, chromedp.Evaluate(fmt.Sprintf("delete window['%s']", resultVar), nil))
 
-	if base64Data == "" {
-		return nil, "", fmt.Errorf("no PDF data received")
+	if raw == "NOT_MODIFIED" {
+		return &PDFResult{ETag: knownETag, NotModified: true}, nil
 	}
 
-	if len(base64Data) > 6 && base64Data[:6] == "ERROR:" {
-		errMsg := base64Data[6:]
+	if errMsg, failed := strings.CutPrefix(raw, "ERROR:"); failed {
 		// Check for HTTP 404 specifically
 		if strings.Contains(errMsg, "HTTP 404") {
-			return nil, "", domain.ErrRemoteFileNotFound
+			return nil, domain.ErrRemoteFileNotFound
 		}
-		return nil, "", fmt.Errorf("fetch error: %s", errMsg)
+		return nil, fmt.Errorf("fetch error: %s", errMsg)
+	}
+
+	etag, base64Data, ok := strings.Cut(raw, "\n")
+	if !ok || base64Data == "" {
+		return nil, fmt.Errorf("no PDF data received")
 	}
 
 	// Decode base64
 	data, err := base64.StdEncoding.DecodeString(base64Data)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to decode PDF data: %w", err)
+		return nil, fmt.Errorf("failed to decode PDF data: %w", err)
 	}
 
-	return data, "", nil
+	return &PDFResult{Content: data, ETag: etag}, nil
 }
 
 // FetchPageWithHash fetches page and returns content with hash
